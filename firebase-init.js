@@ -1,5 +1,11 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-app.js";
-import { getAuth, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
+import { 
+  getAuth, 
+  setPersistence, 
+  inMemoryPersistence, 
+  signInWithEmailAndPassword, 
+  signOut 
+} from "https://www.gstatic.com/firebasejs/13.1.0/firebase-auth.js";
 import { getFirestore, doc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -16,13 +22,17 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 
-// Ekspos ke global window agar bisa diakses dari app.js
+// Paksa sesi login hanya bertahan di RAM (tidak disimpan di browser)
+setPersistence(auth, inMemoryPersistence).catch((err) => {
+  console.error("Gagal mengatur memory persistence:", err);
+});
+
 window.firebaseAuth = auth;
 window.firebaseDb = db;
 window.firebaseFunctions = { 
-  onAuthStateChanged, 
-  createUserWithEmailAndPassword, 
   signInWithEmailAndPassword,
   signOut,
-  doc, setDoc, getDoc 
+  doc, 
+  setDoc, 
+  getDoc 
 };

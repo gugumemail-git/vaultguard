@@ -1,5 +1,5 @@
 // ============================================================
-// VaultGuard v3 — Tema, TOTP, HIBP, history, Firebase Sync
+// VaultGuard v4 — Isolated Multi-User Firebase, Instant Auto-Lock & Memory Wipe
 // ============================================================
 
 // ---------- THEME ----------
@@ -14,9 +14,8 @@ function initTheme() {
 }
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  document.getElementById('theme-icon').innerHTML = theme === 'light' ? '<i data-lucide="sun"></i>' : '<i data-lucide="moon"></i>';
+  document.getElementById('theme-icon').textContent = theme === 'light' ? '☀️' : '🌙';
   document.getElementById('theme-toggle').setAttribute('aria-pressed', theme === 'light');
-  if (window.lucide) lucide.createIcons();
 }
 function toggleTheme() {
   const current = document.documentElement.getAttribute('data-theme');
@@ -29,6 +28,7 @@ function toggleTheme() {
 // ---------- STATE ----------
 let vaultKey = null;
 let vaultSalt = null;
+let vaultMeta = null;
 let vaultData = [];
 let editingId = null;
 let currentFilter = 'all';
@@ -37,6 +37,8 @@ let idleWarningTimer = null;
 let searchDebounce = null;
 let failedAttempts = 0;
 let lockoutUntil = 0;
+let lastCopiedSecret = null;
+let isLocking = false;
 const IDLE_TIMEOUT = 5 * 60 * 1000;
 const IDLE_WARNING = 30 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -44,39 +46,17 @@ const BASE_LOCKOUT = 30 * 1000;
 const totpCache = new Map();
 let totpTickerStarted = false;
 
-// ---------- FIREBASE STATE ----------
+// ---------- FIREBASE STATE & SYNC ----------
 let currentUser = null;
 
-// ---------- FIREBASE FUNCTIONS ----------
-function initFirebaseAuth() {
-  if (!window.firebaseAuth) {
-    console.warn("Firebase belum siap. Pastikan script SDK sudah dimuat di index.html");
-    return;
-  }
-  const { onAuthStateChanged } = window.firebaseFunctions;
-  const auth = window.firebaseAuth;
-  
-  onAuthStateChanged(auth, (user) => {
-    if (user) {
-      currentUser = user;
-      console.log("Sudah login sebagai:", user.email);
-    } else {
-      currentUser = null;
-      console.log("Belum login.");
-    }
-  });
-}
-
 async function saveToFirestore(encryptedData) {
-  if (!currentUser) return;
+  if (!currentUser || !vaultMeta) return;
   const { doc, setDoc } = window.firebaseFunctions;
   const db = window.firebaseDb;
-  
+
   try {
-    const localMeta = await dbGet('meta');
-    
     await setDoc(doc(db, "vaults", currentUser.uid), {
-      meta: localMeta,
+      meta: vaultMeta,
       data: encryptedData,
       updatedAt: new Date().toISOString()
     }, { merge: true });
@@ -86,94 +66,15 @@ async function saveToFirestore(encryptedData) {
   }
 }
 
-async function loadFromFirestore() {
-  if (!currentUser) return null;
+async function loadFromFirestore(userId) {
   const { doc, getDoc } = window.firebaseFunctions;
   const db = window.firebaseDb;
-  
-  try {
-    const docSnap = await getDoc(doc(db, "vaults", currentUser.uid));
-    if (docSnap.exists()) {
-      const cloudData = docSnap.data();
-      
-      if (cloudData.meta && !(await dbGet('meta'))) {
-        await dbSet('meta', cloudData.meta);
-        vaultSalt = b64ToBuf(cloudData.meta.salt);
-      }
-      
-      return cloudData.data; 
-    }
-    return null;
-  } catch (e) {
-    console.error("Firestore Load Error:", e);
-    return null;
+
+  const docSnap = await getDoc(doc(db, "vaults", userId));
+  if (docSnap.exists()) {
+    return docSnap.data();
   }
-}
-async function syncMetaFromCloud(email, pass) {
-  const { signInWithEmailAndPassword, doc, getDoc } = window.firebaseFunctions;
-  const auth = window.firebaseAuth;
-  const db = window.firebaseDb;
-
-  try {
-    const userCredential = await signInWithEmailAndPassword(auth, email, pass);
-    const user = userCredential.user;
-
-    const docSnap = await getDoc(doc(db, "vaults", user.uid));
-    if (docSnap.exists()) {
-      const cloudData = docSnap.data();
-      if (cloudData.meta) {
-        await dbSet('meta', cloudData.meta);
-        return true;
-      }
-    }
-    return false;
-  } catch (e) {
-    console.error("Gagal sinkronisasi meta:", e);
-    return false;
-  }
-}
-
-// ---------- INDEXEDDB ----------
-const DB_NAME = 'vaultguard-db';
-const DB_VERSION = 2;
-const STORE = 'vault';
-function openDB() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = (e) => {
-      const db = e.target.result;
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-async function dbGet(k) {
-  const db = await openDB();
-  return new Promise((res, rej) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const r = tx.objectStore(STORE).get(k);
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-async function dbSet(k, v) {
-  const db = await openDB();
-  return new Promise((res, rej) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(v, k);
-    tx.oncomplete = () => res();
-    tx.onerror = () => rej(tx.error);
-  });
-}
-async function dbDel(k) {
-  const db = await openDB();
-  return new Promise((res, rej) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).delete(k);
-    tx.oncomplete = () => res();
-    tx.onerror = () => rej(tx.error);
-  });
+  return null; // Belum punya ruang brankas (login pertama kali)
 }
 
 // ---------- CRYPTO ----------
@@ -215,10 +116,8 @@ function showToast(msg, type = 'success') {
   const c = document.getElementById('toast-container');
   const t = document.createElement('div');
   t.className = 'toast' + (type === 'error' ? ' error' : type === 'warn' ? ' warn' : '');
-  const icon = type === 'error' ? 'x-circle' : type === 'warn' ? 'alert-triangle' : 'check-circle';
-  t.innerHTML = `<i data-lucide="${icon}"></i> ${escapeHtml(msg)}`;
+  t.innerHTML = `<span aria-hidden="true">${type === 'error' ? '❌' : type === 'warn' ? '⚠️' : '✅'}</span> ${escapeHtml(msg)}`;
   c.appendChild(t);
-  if (window.lucide) lucide.createIcons();
   setTimeout(() => {
     t.style.opacity = '0'; t.style.transform = 'translateX(50px)';
     setTimeout(() => t.remove(), 300);
@@ -258,7 +157,7 @@ function updateStrengthMeter() {
   }
 }
 
-// ---------- IDLE AUTO-LOCK ----------
+// ---------- AUTO-LOCK (IDLE + INSTAN 0 DETIK SAAT PINDAH TAB/WINDOW) ----------
 function resetIdleTimer() {
   clearTimeout(idleTimer);
   clearTimeout(idleWarningTimer);
@@ -268,7 +167,7 @@ function resetIdleTimer() {
     document.getElementById('idle-warning').classList.add('show');
   }, IDLE_TIMEOUT - IDLE_WARNING);
   idleTimer = setTimeout(() => {
-    showToast('Brankas dikunci otomatis', 'warn');
+    showToast('Brankas dikunci otomatis (tidak ada aktivitas)', 'warn');
     lockVault();
   }, IDLE_TIMEOUT);
 }
@@ -276,18 +175,15 @@ function resetIdleTimer() {
   window.addEventListener(evt, resetIdleTimer, { passive: true })
 );
 
-let hiddenTimer = null;
+function handleInstantTabLeave() {
+  if (!vaultKey || isLocking) return;
+  showToast('Brankas dikunci instan karena meninggalkan halaman', 'warn');
+  lockVault();
+}
 document.addEventListener('visibilitychange', () => {
-  if (!vaultKey) return;
-  if (document.hidden) {
-    hiddenTimer = setTimeout(() => {
-      showToast('Brankas dikunci karena tab tidak aktif', 'warn');
-      lockVault();
-    }, 30000);
-  } else {
-    clearTimeout(hiddenTimer);
-  }
+  if (document.hidden) handleInstantTabLeave();
 });
+window.addEventListener('blur', handleInstantTabLeave);
 
 // ---------- RATE LIMITING ----------
 function isLockedOut() { return Date.now() < lockoutUntil; }
@@ -305,120 +201,80 @@ function recordFailure() {
 }
 function resetFailures() { failedAttempts = 0; lockoutUntil = 0; }
 
-// ---------- AUTH ----------
-async function checkSetup() {
-  const meta = await dbGet('meta');
-  if (!meta) {
-    document.getElementById('lock-title').textContent = 'Tanam Kelapa Hijau';
-    document.getElementById('lock-sub').textContent = 'Tentukan password utama untuk membuka kelapa hijau Anda';
-    document.getElementById('confirm-group').style.display = 'block';
-    document.getElementById('unlock-btn-text').textContent = 'Tanam Kelapa Hijau';
-  } else {
-    document.getElementById('lock-title').textContent = 'Kelapa Hijau';
-    document.getElementById('lock-sub').textContent = 'Tanam kelapa hijau anda sekarang';
-    document.getElementById('confirm-group').style.display = 'none';
-    document.getElementById('unlock-btn-text').textContent = 'Buka Kebun';
-  }
-}
-
+// ---------- AUTH (FIREBASE LOGIN & AUTO-PROVISIONING PER AKUN) ----------
 async function unlockVault() {
-  if (isLockedOut()) { document.getElementById('auth-error').textContent = 'Terkunci sementara. Tunggu.'; return; }
-  
+  if (isLockedOut()) {
+    document.getElementById('auth-error').textContent = 'Terkunci sementara. Tunggu.';
+    return;
+  }
+
   const email = document.getElementById('master-email').value.trim();
   const pass = document.getElementById('master-pass').value;
-  const confirmPass = document.getElementById('confirm-pass').value;
   const errEl = document.getElementById('auth-error');
+  const btnEl = document.getElementById('unlock-btn');
   errEl.textContent = '';
 
-  if (!email || !pass) { errEl.textContent = 'Email dan Master Password wajib diisi.'; return; }
-  
-  if (!window.firebaseFunctions) {
-    errEl.textContent = 'Sistem autentikasi belum siap. Coba refresh halaman.';
+  if (!email || !pass) {
+    errEl.textContent = 'Email dan Master Password wajib diisi.';
     return;
   }
 
-  const meta = await dbGet('meta');
-  const { createUserWithEmailAndPassword, signInWithEmailAndPassword } = window.firebaseFunctions;
+  if (!window.firebaseFunctions || !window.firebaseAuth) {
+    errEl.textContent = 'Sistem Firebase belum siap. Coba refresh halaman.';
+    return;
+  }
+
+  btnEl.disabled = true;
+  const { signInWithEmailAndPassword } = window.firebaseFunctions;
   const auth = window.firebaseAuth;
 
-  if (!meta) {
-    if (pass !== confirmPass) { errEl.textContent = 'Konfirmasi tidak cocok!'; return; }
-    if (pass.length < 8) { errEl.textContent = 'Minimal 8 karakter.'; return; }
-    
-    try {
-      const userCredential = await createUserWithEmailAndPassword(auth, email, pass);
-      const user = userCredential.user;
-      
+  try {
+    // 1. Login terhadap akun yang sudah dibuat Admin di Firebase Console
+    const userCredential = await signInWithEmailAndPassword(auth, email, pass);
+    currentUser = userCredential.user;
+
+    // 2. Tarik ruang brankas pribadi berdasarkan UID akun ini
+    const cloudRecord = await loadFromFirestore(currentUser.uid);
+
+    if (!cloudRecord || !cloudRecord.meta) {
+      // Login pertama kali untuk akun baru yang baru dibuatkan di Firebase Console:
+      // Buatkan ruang brankas + salt pribadi secara otomatis
       const salt = crypto.getRandomValues(new Uint8Array(16));
       vaultSalt = salt;
-      vaultKey = await deriveKey(pass, salt);
+      vaultMeta = { salt: bufToB64(salt), iterations: 600000 };
+      vaultKey = await deriveKey(pass, salt, 600000);
       vaultData = [];
-      
-      const metaData = { salt: bufToB64(salt), iterations: 600000 };
-      await dbSet('meta', metaData);
-      
-      const { doc, setDoc } = window.firebaseFunctions;
-      const db = window.firebaseDb;
-      await setDoc(doc(db, "vaults", user.uid), {
-        meta: metaData,
-        data: null,
-        updatedAt: new Date().toISOString()
-      });
 
-      showApp();
-      showToast('Akun dan Brankas berhasil dibuat');
-    } catch (error) {
-      if (error.code === 'auth/email-already-in-use') {
-        errEl.textContent = 'Email terdeteksi di Cloud. Menarik data...';
-        
-        const success = await syncMetaFromCloud(email, pass);
-        
-        if (success) {
-          showToast('Data berhasil ditarik. Membuka brankas...', 'success');
-          setTimeout(() => unlockVault(), 1000);
-        } else {
-          document.getElementById('lock-title').textContent = 'Buka Kelapa Hijau';
-          document.getElementById('lock-sub').textContent = 'Email terdeteksi. Silakan klik tombol untuk Login.';
-          document.getElementById('confirm-group').style.display = 'none';
-          document.getElementById('unlock-btn-text').textContent = 'Login Brankas';
-          errEl.textContent = 'Email terdaftar, tapi password salah atau data cloud tidak ditemukan.';
-          recordFailure();
-        }
-      } else {
-        errEl.textContent = 'Gagal mendaftar: ' + error.message;
-      }
+      await saveToFirestore(null);
+      showToast('Ruang brankas pribadi berhasil diinisialisasi');
+    } else {
+      // Akun sudah memiliki ruang brankas: dekripsi dengan salt masing-masing
+      vaultMeta = cloudRecord.meta;
+      vaultSalt = b64ToBuf(vaultMeta.salt);
+      vaultKey = await deriveKey(pass, vaultSalt, vaultMeta.iterations || 600000);
+      vaultData = cloudRecord.data ? await decryptVault(cloudRecord.data, vaultKey) : [];
+      showToast('Brankas pribadi berhasil dibuka');
     }
-    return;
-  }
 
-  try {
-    await signInWithEmailAndPassword(auth, email, pass);
-    
-    vaultSalt = b64ToBuf(meta.salt);
-    vaultKey = await deriveKey(pass, vaultSalt, meta.iterations);
-    
-    let stored = await dbGet('vault');
-    if (!stored && currentUser) {
-      stored = await loadFromFirestore();
-      if (stored) await dbSet('vault', stored);
-    }
-    
-    vaultData = stored ? await decryptVault(stored, vaultKey) : [];
     resetFailures();
     showApp();
-    showToast('Brankas berhasil dibuka');
   } catch (e) {
+    console.error("Unlock Error:", e);
     recordFailure();
-    errEl.textContent = 'Email atau Master Password salah.';
+    errEl.textContent = 'Akses ditolak: Email tidak terdaftar atau Master Password salah.';
+    vaultKey = null;
+    vaultData = [];
+  } finally {
+    btnEl.disabled = false;
   }
 }
 
 function showApp() {
   document.getElementById('lock-screen').classList.add('hidden');
   document.getElementById('app').classList.add('visible');
+  document.getElementById('active-user-email').textContent = currentUser ? currentUser.email : 'AES-256 Encrypted';
   document.getElementById('master-email').value = '';
   document.getElementById('master-pass').value = '';
-  document.getElementById('confirm-pass').value = '';
   document.getElementById('rate-limit-info').textContent = '';
   resetIdleTimer();
   renderList();
@@ -428,28 +284,85 @@ function showApp() {
   }
 }
 
-function lockVault() {
-  vaultKey = null;
-  vaultData = [];
-  clearTimeout(idleTimer);
-  clearTimeout(idleWarningTimer);
-  clearTimeout(hiddenTimer);
-  document.getElementById('idle-warning').classList.remove('show');
-  document.getElementById('app').classList.remove('visible');
-  document.getElementById('lock-screen').classList.remove('hidden');
-  document.getElementById('sidebar').classList.remove('open');
-  closeModal();
+async function lockVault() {
+  if (isLocking) return;
+  isLocking = true;
+
+  try {
+    // 1. Timpa seluruh properti sensitif di dalam vaultData sebelum dihapus dari RAM
+    if (Array.isArray(vaultData)) {
+      for (let i = 0; i < vaultData.length; i++) {
+        const item = vaultData[i];
+        if (item) {
+          if (Array.isArray(item.history)) {
+            item.history.forEach(h => { h.pass = ''; });
+            item.history.length = 0;
+          }
+          item.pass = '';
+          item.totpSecret = '';
+          item.note = '';
+          item.user = '';
+          item.site = '';
+          vaultData[i] = null;
+        }
+      }
+      vaultData.length = 0;
+    }
+    vaultData = [];
+
+    // 2. Nol-kan buffer salt & putus kunci kriptografi
+    if (vaultSalt instanceof Uint8Array) {
+      vaultSalt.fill(0);
+    }
+    vaultSalt = null;
+    vaultMeta = null;
+    vaultKey = null;
+
+    // 3. Bersihkan cache TOTP dan seluruh timer
+    totpCache.clear();
+    clearTimeout(idleTimer);
+    clearTimeout(idleWarningTimer);
+    clearTimeout(searchDebounce);
+
+    // 4. Bersihkan sisa DOM & pencarian
+    document.getElementById('password-list').innerHTML = '';
+    document.getElementById('search-input').value = '';
+    document.getElementById('active-user-email').textContent = 'AES-256 Encrypted';
+    document.getElementById('idle-warning').classList.remove('show');
+    currentFilter = 'all';
+
+    // 5. Bersihkan clipboard seketika jika masih berisi rahasia terakhir
+    if (lastCopiedSecret) {
+      const secretToClear = lastCopiedSecret;
+      lastCopiedSecret = null;
+      try {
+        const currentClip = await navigator.clipboard.readText();
+        if (currentClip === secretToClear) {
+          await navigator.clipboard.writeText('');
+        }
+      } catch (_) {}
+    }
+
+    // 6. Sign out sesi Firebase dari memori
+    if (window.firebaseAuth && window.firebaseFunctions && currentUser) {
+      await window.firebaseFunctions.signOut(window.firebaseAuth).catch(() => {});
+    }
+    currentUser = null;
+
+    // 7. Tutup modal & tampilkan layar kunci
+    closeModal();
+    document.getElementById('app').classList.remove('visible');
+    document.getElementById('lock-screen').classList.remove('hidden');
+    document.getElementById('sidebar').classList.remove('open');
+  } finally {
+    isLocking = false;
+  }
 }
 
 async function saveVault() {
-  if (!vaultKey) return;
+  if (!vaultKey || !currentUser) return;
   const enc = await encryptVault(vaultData, vaultKey);
-  
-  await dbSet('vault', enc);
-  
-  if (currentUser) {
-    await saveToFirestore(enc);
-  }
+  await saveToFirestore(enc);
 }
 
 // ---------- RENDER ----------
@@ -511,8 +424,7 @@ function renderList() {
   document.getElementById('list-title').textContent = titles[currentFilter];
 
   if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="empty-state"><div class="emoji" aria-hidden="true"><i data-lucide="search-x"></i></div><p>Tidak ada password ditemukan</p></div>`;
-    if (window.lucide) lucide.createIcons();
+    listEl.innerHTML = `<div class="empty-state"><div class="emoji" aria-hidden="true">🔍</div><p>Tidak ada password ditemukan</p></div>`;
     return;
   }
   const labels = { strong: 'Kuat', medium: 'Sedang', weak: 'Lemah' };
@@ -524,7 +436,7 @@ function renderList() {
       <div class="totp-container" data-totp-id="${escapeHtml(e.id)}">
         <span class="totp-code" id="totp-code-${escapeHtml(e.id)}">······</span>
         <span class="totp-timer" id="totp-timer-${escapeHtml(e.id)}">30s</span>
-        <button class="totp-copy-btn" data-action="copy-totp" data-id="${escapeHtml(e.id)}" title="Salin kode TOTP"><i data-lucide="copy"></i></button>
+        <button class="totp-copy-btn" data-action="copy-totp" data-id="${escapeHtml(e.id)}" title="Salin kode TOTP">📋</button>
       </div>
       <div class="totp-bar"><div class="totp-bar-fill" id="totp-bar-${escapeHtml(e.id)}" style="width:100%"></div></div>
     ` : '';
@@ -533,13 +445,13 @@ function renderList() {
         <div class="site-icon" style="background:${escapeHtml(e.color || '#4f8cff')}">${escapeHtml(getInitials(e.site))}</div>
         <div class="item-info">
           <div class="site-name">
-            ${e.favorite ? '<span class="fav" aria-label="Favorit"><i data-lucide="star" style="fill: currentColor; width: 16px; height: 16px;"></i></span>' : ''}
+            ${e.favorite ? '<span class="fav" aria-label="Favorit">★</span>' : ''}
             ${escapeHtml(e.site)}
           </div>
           <div class="username">${escapeHtml(e.user || '—')}</div>
           ${(e.tags && e.tags.length) || isOld || e.breached ? `<div class="tags">
-            ${e.breached ? '<span class="tag breached"><i data-lucide="alert-triangle" style="width:12px;height:12px;margin-right:4px;"></i> Bocor</span>' : ''}
-            ${isOld ? '<span class="tag old"><i data-lucide="clock" style="width:12px;height:12px;margin-right:4px;"></i> Lama</span>' : ''}
+            ${e.breached ? '<span class="tag breached">⚠ Bocor</span>' : ''}
+            ${isOld ? '<span class="tag old">⏰ Lama</span>' : ''}
             ${(e.tags || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}
           </div>` : ''}
           ${totpBlock}
@@ -547,18 +459,15 @@ function renderList() {
         <div class="item-password">••••••••••</div>
         <span class="strength-badge ${strength}">${labels[strength]}</span>
         <div class="item-actions">
-          <button class="icon-btn star ${e.favorite ? 'active' : ''}" data-action="favorite" data-id="${escapeHtml(e.id)}" title="Favorit" aria-label="Tandai favorit">
-            <i data-lucide="star" ${e.favorite ? 'style="fill: currentColor;"' : ''}></i>
-          </button>
-          <button class="icon-btn" data-action="copy-pass" data-id="${escapeHtml(e.id)}" title="Salin password" aria-label="Salin password"><i data-lucide="clipboard-copy"></i></button>
-          <button class="icon-btn" data-action="edit" data-id="${escapeHtml(e.id)}" title="Edit" aria-label="Edit"><i data-lucide="pencil"></i></button>
-          <button class="icon-btn danger" data-action="delete" data-id="${escapeHtml(e.id)}" title="Hapus" aria-label="Hapus"><i data-lucide="trash-2"></i></button>
+          <button class="icon-btn star ${e.favorite ? 'active' : ''}" data-action="favorite" data-id="${escapeHtml(e.id)}" title="Favorit" aria-label="Tandai favorit">${e.favorite ? '★' : '☆'}</button>
+          <button class="icon-btn" data-action="copy-pass" data-id="${escapeHtml(e.id)}" title="Salin password" aria-label="Salin password">📋</button>
+          <button class="icon-btn" data-action="edit" data-id="${escapeHtml(e.id)}" title="Edit" aria-label="Edit">✏️</button>
+          <button class="icon-btn danger" data-action="delete" data-id="${escapeHtml(e.id)}" title="Hapus" aria-label="Hapus">🗑️</button>
         </div>
       </div>
     `;
   }).join('');
   fillAllTotp();
-  if (window.lucide) lucide.createIcons(); // Render ikon untuk item list yang baru dibuat
 }
 
 function getInitials(site) {
@@ -579,12 +488,14 @@ async function copyPass(id) {
   if (!e) return;
   try {
     await navigator.clipboard.writeText(e.pass);
+    lastCopiedSecret = e.pass;
     showToast(`Password ${e.site} disalin (auto-clear 30s)`);
     const pass = e.pass;
     setTimeout(async () => {
       try {
         const cur = await navigator.clipboard.readText();
         if (cur === pass) await navigator.clipboard.writeText('');
+        if (lastCopiedSecret === pass) lastCopiedSecret = null;
       } catch (_) {}
     }, 30000);
   } catch { showToast('Gagal menyalin', 'error'); }
@@ -632,20 +543,29 @@ function editEntry(id) {
 function closeModal() {
   document.getElementById('modal').classList.remove('open');
   editingId = null;
+
+  ['in-site', 'in-link', 'in-user', 'in-pass', 'in-tags', 'in-note', 'in-totp'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  document.getElementById('in-pass').type = 'password';
+  const previewEl = document.getElementById('totp-preview');
+  if (previewEl) {
+    previewEl.innerHTML = '';
+    previewEl.style.display = 'none';
+  }
 }
 
 function toggleMasterPass(btn) {
   const input = btn.previousElementSibling;
   input.type = input.type === 'password' ? 'text' : 'password';
-  btn.innerHTML = input.type === 'password' ? '<i data-lucide="eye"></i>' : '<i data-lucide="eye-off"></i>';
-  if (window.lucide) lucide.createIcons();
+  btn.textContent = input.type === 'password' ? '👁' : '🙈';
 }
 
 function toggleModalPass(btn) {
   const input = btn.previousElementSibling;
   input.type = input.type === 'password' ? 'text' : 'password';
-  btn.innerHTML = input.type === 'password' ? '<i data-lucide="eye"></i>' : '<i data-lucide="eye-off"></i>';
-  if (window.lucide) lucide.createIcons();
+  btn.textContent = input.type === 'password' ? '👁' : '🙈';
 }
 
 // ---------- GENERATORS ----------
@@ -739,6 +659,7 @@ function totpSecondsRemaining() {
 }
 
 async function fillAllTotp() {
+  if (!vaultKey) return;
   for (const entry of vaultData.filter(e => e.totpSecret)) {
     const codeEl = document.getElementById(`totp-code-${entry.id}`);
     if (!codeEl) continue;
@@ -758,11 +679,13 @@ async function copyTotp(entryId) {
   if (!code) { showToast('Kode TOTP belum siap', 'warn'); return; }
   try {
     await navigator.clipboard.writeText(code);
+    lastCopiedSecret = code;
     showToast('Kode TOTP disalin');
     setTimeout(async () => {
       try {
         const cur = await navigator.clipboard.readText();
         if (cur === code) await navigator.clipboard.writeText('');
+        if (lastCopiedSecret === code) lastCopiedSecret = null;
       } catch (_) {}
     }, 20000);
   } catch {
@@ -772,6 +695,7 @@ async function copyTotp(entryId) {
 
 function startTotpTicker() {
   setInterval(async () => {
+    if (!vaultKey) return; // Berhenti memproses saat brankas terkunci
     const entries = vaultData.filter(e => e.totpSecret);
     for (const entry of entries) {
       const codeEl = document.getElementById(`totp-code-${entry.id}`);
@@ -1004,7 +928,6 @@ document.querySelectorAll('.nav-item').forEach(btn => {
 
 // ---------- KEYBOARD ----------
 document.getElementById('master-pass').addEventListener('keydown', e => { if (e.key === 'Enter') unlockVault(); });
-document.getElementById('confirm-pass').addEventListener('keydown', e => { if (e.key === 'Enter') unlockVault(); });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeModal();
   if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
@@ -1017,14 +940,9 @@ document.addEventListener('keydown', e => {
   }
 });
 
+// ---------- INITIALIZATION ----------
 window.addEventListener('load', () => {
-  // --- INISIALISASI IKON ---
-  if (window.lucide) lucide.createIcons();
-
-  // --- INISIALISASI LAINNYA ---
   initTheme();
-  initFirebaseAuth();
-  checkSetup();
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js')
@@ -1032,7 +950,6 @@ window.addEventListener('load', () => {
       .catch((err) => console.log('PWA Gagal:', err));
   }
 
-  // --- EVENT LISTENERS TOMBOL ---
   document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
   document.getElementById('unlock-btn').addEventListener('click', unlockVault);
   document.querySelector('.btn-lock').addEventListener('click', lockVault);
@@ -1078,9 +995,6 @@ window.addEventListener('load', () => {
   document.getElementById('csv-file').addEventListener('change', importCSV);
 });
 
-// ==========================================
-// EVENT DELEGATION UNTUK TOMBOL DI DALAM LIST
-// ==========================================
 document.getElementById('password-list').addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-action]');
   if (!btn) return;
